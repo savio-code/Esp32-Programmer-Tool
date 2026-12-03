@@ -13,6 +13,7 @@
 #include <QPair>
 #include <QTextCursor>
 #include <QTextCharFormat>
+#include <QSet>
 
 #include "serialmonitor.h"
 
@@ -83,6 +84,24 @@ private:
     void parseFuseStatus(const QString &output);
 
     void executeNextCommand();
+    bool isBusy() const;
+    bool anyFuseSelected() const;
+    QString currentBoardMac() const;
+    void onChipInfoReady();
+    void tryStartBatchBoard();
+    void finishBatchBoard(bool success);
+    void updateBatchCounter();
+    void startBatchOnCurrentBoard();
+    bool batchSkipsDialogs() const;
+    void askEncryptionSetup();
+    void probeBatchBoard();
+    void handleBatchProbeResult(bool success);
+    void pollForChip();
+    void updateChipPolling();
+    void showNoChipDetected();
+    void acceptEncryptedOutput(const QString &sourcePath, const QString &outputPath);
+    QString encryptCacheDir() const;
+    QString encryptedCacheFilePath(const QString &sourcePath, quint32 address) const;
     void performEncryptionSetup();
     void handleEncryptionStepComplete();
     void encryptFirmwareWithKey();
@@ -144,6 +163,10 @@ private:
     QComboBox *baudRateComboBox;
     QCheckBox *encryptFlashCheckBox;
     QCheckBox *compressCheckBox;
+    QCheckBox *batchModeCheckBox;
+    QCheckBox *batchSkipDialogsCheckBox;
+    QLabel *batchCounterLabel;
+    QPushButton *batchResetBtn;
 
     QPushButton *flashBtn;
     QPushButton *eraseFlashBtn;
@@ -191,6 +214,22 @@ private:
     bool flashingEncryptedImages;   // dedicated flag for encrypted flash detection
     bool handlingKeyBurned;         // guard against double-calling checkAndHandleKeyBurned()
     bool pendingEncryptionSuccessDialog = false;
+
+    // Batch programming: auto-flash each newly detected board
+    bool batchRunActive = false;        // a batch-initiated flash is in progress
+    bool batchPendingStart = false;     // a port appeared; start batch once chip info is read
+    QTimer *batchPollTimer = nullptr;   // while batch is armed, checks whether a chip answers
+    QTimer *chipPollTimer = nullptr;    // no chip answering yet: keeps probing the selected port
+    bool portProbeActive = false;       // the flash-id currently running is a presence probe
+    bool probeFailureLogged = false;    // "no ESP32 answering" already written for this port
+    QString batchLastMac;               // MAC of the chip currently seen by the poll ("" = none)
+    bool chipQueueFailed = false;       // chip-info queue (flash-id/summary) failed
+    int batchPassCount = 0;
+    int batchFailCount = 0;
+    QSet<QString> batchDoneMacs;        // boards already programmed in this batch
+    QString batchMac;                   // MAC of the board currently being batch-flashed
+    QString cachedPythonPath;           // resolved once, reused for every esptool call
+    QString pendingEncryptCacheFinal;   // cache destination for the encrypt step in progress
 
     int fuseBurnIndex;
     int flashRetryCount;

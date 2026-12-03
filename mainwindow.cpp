@@ -23,6 +23,54 @@
 #include <QTextCursor>
 #include <QTextCharFormat>
 #include <QColor>
+#include <QStandardPaths>
+#include <QCryptographicHash>
+
+namespace {
+
+// Espressif boards show up behind one of these USB-serial bridges (or the
+// native USB-JTAG/serial peripheral). Anything else (Bluetooth, modems, ...)
+// is ignored by auto-detection so it never triggers esptool.
+bool isLikelyEspPort(const SimplePortInfo &port)
+{
+    if (port.hasVendorIdentifier) {
+        switch (port.vendorIdentifier) {
+        case 0x10C4: // Silicon Labs CP210x
+        case 0x1A86: // WCH CH340/CH341/CH343
+        case 0x0403: // FTDI
+        case 0x067B: // Prolific PL2303
+        case 0x303A: // Espressif native USB
+            return true;
+        default:
+            break;
+        }
+    }
+    const QString d = port.description.toLower();
+    return d.contains("cp210") || d.contains("ch340") || d.contains("ch341") ||
+           d.contains("ch343") || d.contains("ftdi") || d.contains("espressif") ||
+           d.contains("jtag/serial");
+}
+
+// esptool prints one progress line per percentage step; collapse runs of them
+// so each read chunk adds one log line instead of dozens.
+QString collapseProgressLines(const QString &text)
+{
+    const QStringList lines = text.split('\n', Qt::SkipEmptyParts);
+    QStringList out;
+    bool prevProgress = false;
+    for (const QString &line : lines) {
+        const bool progress = line.startsWith("Writing at") && line.contains('%');
+        if (progress && prevProgress) {
+            out.last() = line;
+        } else {
+            out << line;
+        }
+        prevProgress = progress;
+    }
+    return out.join('\n');
+}
+
+} // namespace
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
@@ -316,8 +364,43 @@ void MainWindow::setupUI()
     compressCheckBox->setToolTip("Compress data during flashing");
     compressCheckBox->setChecked(true);
 
+    batchSkipDialogsCheckBox = new QCheckBox("Skip setup dialogs in batch");
+    batchSkipDialogsCheckBox->setToolTip(
+        "Batch runs only: answer 'Yes' to the encryption setup, key-already-burned\n"
+        "and setup-complete dialogs automatically. Setup still burns eFuses\n"
+        "(IRREVERSIBLE) on every board that is not configured yet.\n"
+        "Error dialogs still appear.");
+
+    batchModeCheckBox = new QCheckBox("Batch mode");
+    batchModeCheckBox->setToolTip(
+        "Auto-program every newly detected ESP32 with the current settings.\n"
+        "Each board is programmed once (by MAC address). Boards that need a\n"
+        "confirmation (first-time encryption setup, security fuses) are never\n"
+        "started automatically.");
+
+    batchCounterLabel = new QLabel("Batch: 0 passed, 0 failed");
+    batchResetBtn = new QPushButton("Reset batch");
+    batchResetBtn->setToolTip("Clear pass/fail counts and the list of boards already programmed");
+    batchResetBtn->setMaximumHeight(22);
+
+    // The programmer's USB-serial port is always present, so a board is only
+    // detected by talking to the chip. While batch mode is armed we poll it.
+    batchPollTimer = new QTimer(this);
+    batchPollTimer->setInterval(3000);
+    connect(batchPollTimer, &QTimer::timeout, this, &MainWindow::probeBatchBoard);
+
+    // Same idea outside batch mode: until a chip answers, keep probing the
+    // selected port so a board plugged into the always-present adapter is found.
+    chipPollTimer = new QTimer(this);
+    chipPollTimer->setInterval(3000);
+    connect(chipPollTimer, &QTimer::timeout, this, &MainWindow::pollForChip);
+
     optionsLayout->addWidget(encryptFlashCheckBox);
     optionsLayout->addWidget(compressCheckBox);
+    optionsLayout->addWidget(batchModeCheckBox);
+    optionsLayout->addWidget(batchSkipDialogsCheckBox);
+    optionsLayout->addWidget(batchCounterLabel);
+    optionsLayout->addWidget(batchResetBtn);
     optionsLayout->addStretch();
 
     settingsLayout->addWidget(optionsGroup);
@@ -384,6 +467,8 @@ void MainWindow::setupUI()
     logTextEdit->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     logTextEdit->setStyleSheet("QTextEdit { background-color: #1e1e1e; color: #d4d4d4; }");
     logTextEdit->setMaximumHeight(180);
+    // Bound the log so long batch sessions don't slow down the widget.
+    logTextEdit->document()->setMaximumBlockCount(5000);
     logLayout->addWidget(logTextEdit);
 
     flashLayout->addWidget(logGroup);
@@ -943,6 +1028,47 @@ void MainWindow::setupAutoSave()
 
     connect(encryptFlashCheckBox, &QCheckBox::stateChanged, this, &MainWindow::saveSettings);
     connect(compressCheckBox, &QCheckBox::stateChanged, this, &MainWindow::saveSettings);
+    connect(batchModeCheckBox, &QCheckBox::stateChanged, this, &MainWindow::saveSettings);
+    connect(batchSkipDialogsCheckBox, &QCheckBox::stateChanged, this, &MainWindow::saveSettings);
+    connect(batchSkipDialogsCheckBox, &QCheckBox::stateChanged, this, [this](int state) {
+        if (!isSettingLoaded || state != Qt::Checked) return;   // only when the user ticks it
+        const auto answer = QMessageBox::warning(
+            this, "Skip setup dialogs in batch",
+            "With this ticked, batch mode answers YES to the encryption setup and key-burned dialogs.\n\n"
+            "Setup BURNS eFUSES on every board it sees that is not configured yet. "
+            "This cannot be undone, and no further prompt will appear.\n\n"
+            "Only tick this for boards that are meant to be set up. Continue?",
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (answer != QMessageBox::Yes) {
+            // Untick after this signal finishes, not inside it.
+            QTimer::singleShot(0, this, [this]() { batchSkipDialogsCheckBox->setChecked(false); });
+            appendLog("Skip setup dialogs: left off.", "gray");
+        } else {
+            appendLog("Skip setup dialogs ON: batch setup will run without prompts.", "yellow");
+        }
+    });
+    connect(batchModeCheckBox, &QCheckBox::stateChanged, this, [this](int) {
+        if (!isSettingLoaded) return;   // ignore the change made by loadSettings()
+        updateBatchCounter();
+        updateChipPolling();
+        if (batchModeCheckBox->isChecked()) {
+            appendLog("Batch mode ON: each ESP32 will be programmed when it is connected.", "green");
+            batchLastMac.clear();
+            batchPollTimer->start();
+            probeBatchBoard();   // a board that is already connected starts now
+        } else {
+            batchPollTimer->stop();
+            batchLastMac.clear();
+            appendLog("Batch mode OFF.", "gray");
+        }
+    });
+    connect(batchResetBtn, &QPushButton::clicked, this, [this]() {
+        batchDoneMacs.clear();
+        batchPassCount = 0;
+        batchFailCount = 0;
+        updateBatchCounter();
+        appendLog("Batch counters reset", "gray");
+    });
     connect(portComboBox, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &MainWindow::saveSettings);
 }
 
@@ -967,6 +1093,8 @@ void MainWindow::loadSettings()
 
     encryptFlashCheckBox->setChecked(settings->value("encryptFlash", false).toBool());
     compressCheckBox->setChecked(settings->value("compress", true).toBool());
+    batchModeCheckBox->setChecked(settings->value("batchMode", false).toBool());
+    batchSkipDialogsCheckBox->setChecked(settings->value("batchSkipDialogs", false).toBool());
 
     QString lastPort = settings->value("lastPort", "").toString();
     int portIndex = portComboBox->findText(lastPort);
@@ -980,6 +1108,10 @@ void MainWindow::loadSettings()
     firmwareFileEdit->setText(selectedFirmwarePath);
 
     isSettingLoaded = true;
+    updateBatchCounter();
+    if (batchModeCheckBox->isChecked()) {
+        batchPollTimer->start();   // resume polling after restart; the first probe runs on the timer
+    }
     appendLog("Settings loaded", "gray");
     updateFlashButton();
 }
@@ -1003,6 +1135,8 @@ void MainWindow::saveSettings()
 
     settings->setValue("encryptFlash", encryptFlashCheckBox->isChecked());
     settings->setValue("compress", compressCheckBox->isChecked());
+    settings->setValue("batchMode", batchModeCheckBox->isChecked());
+    settings->setValue("batchSkipDialogs", batchSkipDialogsCheckBox->isChecked());
 
     if (portComboBox->currentIndex() >= 0) {
         settings->setValue("lastPort", portComboBox->currentText());
@@ -1319,6 +1453,9 @@ void MainWindow::executeNextCommand()
         commandQueueRunning = false;
         commandQueueIndex = 0;
         commandQueue.clear();
+        if (!chipQueueFailed) {
+            onChipInfoReady();
+        }
         return;
     }
 
@@ -1326,7 +1463,9 @@ void MainWindow::executeNextCommand()
     commandQueueIndex++;
 
     if (command == "flash-id") {
-        appendLog("Reading chip information...", "gray");
+        if (!portProbeActive) {
+            appendLog("Reading chip information...", "gray");
+        }
         QStringList args;
         args << "--port" << portComboBox->currentText();
         args << "flash-id";
@@ -1496,6 +1635,11 @@ void MainWindow::onClearAll()
 
 void MainWindow::onRefreshPorts()
 {
+    if (isBusy()) {
+        appendLog("ℹ️ Wait for the current operation to finish before refreshing.", "yellow");
+        return;
+    }
+
     appendLog("========================================", "gray");
     appendLog("🔄 Refreshing ports and chip information...", "gray");
     appendLog("========================================", "gray");
@@ -1540,12 +1684,7 @@ void MainWindow::onRefreshPorts()
                 portComboBox->addItem(port.portName);
             }
 
-            QString desc = port.description.toLower();
-            if (desc.contains("cp210") ||
-                desc.contains("ch340") ||
-                desc.contains("ch341") ||
-                desc.contains("ftdi")) {
-
+            if (isLikelyEspPort(port)) {
                 espFound = true;
                 appendLog(QString("✅ Found ESP32 on port %1 (%2)").arg(port.portName, port.description), "green");
 
@@ -1867,12 +2006,34 @@ void MainWindow::encryptNextFile()
     appendLog(QString("   Address: %1  →  Output: %2")
                   .arg(formatOffset(address), QFileInfo(targetPath).fileName()), "gray");
 
+    // Same key + same image + same address always gives the same ciphertext,
+    // so reuse it. This is what makes repeat flashing / batch runs fast.
+    const QString cacheFinal = encryptedCacheFilePath(sourcePath, address);
+    if (!cacheFinal.isEmpty() && QFile::exists(cacheFinal)) {
+        appendLog(QString("♻️ Using cached encrypted image: %1").arg(QFileInfo(cacheFinal).fileName()), "green");
+        acceptEncryptedOutput(sourcePath, cacheFinal);
+        encryptionFileIndex++;
+        progressBar->setValue(encryptionFileIndex);
+        QTimer::singleShot(0, this, [this]() {
+            encryptNextFile();
+        });
+        return;
+    }
+
     // Guard against paths with spaces for espsecure too
     QString safeKeyPath = ensureNoSpacePath(selectedKeyPath);
     QString safeSourcePath = ensureNoSpacePath(sourcePath);
 
     QString safeTargetPath = targetPath;
-    if (safeTargetPath.contains(' ')) {
+    pendingEncryptCacheFinal.clear();
+    if (!cacheFinal.isEmpty()) {
+        // Write to a .partial file and rename on success, so an aborted run
+        // never leaves a truncated image in the cache.
+        QDir().mkpath(QFileInfo(cacheFinal).absolutePath());
+        safeTargetPath = cacheFinal + ".partial";
+        QFile::remove(safeTargetPath);
+        pendingEncryptCacheFinal = cacheFinal;
+    } else if (safeTargetPath.contains(' ')) {
         QFileInfo outFi(targetPath);
         QString tempDir = QDir::tempPath() + "/esp32_flasher_tmp";
         QDir().mkpath(tempDir);
@@ -1895,9 +2056,106 @@ void MainWindow::encryptNextFile()
     runModuleCommand("espsecure", args);
 }
 
+void MainWindow::acceptEncryptedOutput(const QString &sourcePath, const QString &outputPath)
+{
+    if (sourcePath == selectedBootloaderPath) {
+        encryptedBootloaderPath = outputPath;
+        appendLog("✅ Bootloader encrypted: " + QFileInfo(encryptedBootloaderPath).fileName(), "green");
+    } else if (sourcePath == selectedPartitionPath) {
+        encryptedPartitionPath = outputPath;
+        appendLog("✅ Partition table encrypted: " + QFileInfo(encryptedPartitionPath).fileName(), "green");
+    } else if (sourcePath == selectedFirmwarePath) {
+        encryptedFirmwarePath = outputPath;
+        appendLog("✅ Firmware encrypted: " + QFileInfo(encryptedFirmwarePath).fileName(), "green");
+    } else {
+        appendLog("⚠️ Encrypted output does not match any known source — assuming firmware.", "yellow");
+        encryptedFirmwarePath = outputPath;
+    }
+}
+
+// Cache lives in the per-user local data area. Returns empty (= caching off)
+// if that path contains spaces, because espsecure arguments are not quoted.
+QString MainWindow::encryptCacheDir() const
+{
+    const QString base = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
+    if (base.isEmpty() || base.contains(' ')) {
+        return QString();
+    }
+    return base + "/esp32_flasher_encrypted";
+}
+
+// Cache key = SHA-256 over key file, address and image bytes. The key is only
+// hashed, never stored, and the cached files are ciphertext.
+QString MainWindow::encryptedCacheFilePath(const QString &sourcePath, quint32 address) const
+{
+    const QString dir = encryptCacheDir();
+    if (dir.isEmpty() || selectedKeyPath.isEmpty()) {
+        return QString();
+    }
+
+    QFile keyFile(selectedKeyPath);
+    QFile srcFile(sourcePath);
+    if (!keyFile.open(QIODevice::ReadOnly) || !srcFile.open(QIODevice::ReadOnly)) {
+        return QString();
+    }
+
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    hash.addData(QByteArrayLiteral("esp32-flash-encrypt-cache-v1"));
+    hash.addData(keyFile.readAll());
+    hash.addData(QByteArray::number(qulonglong(address)));
+    hash.addData(&srcFile);
+
+    return dir + "/" + QString::fromLatin1(hash.result().toHex()) + ".bin";
+}
+
+// Batch runs with "Skip setup dialogs" ticked answer these questions automatically.
+bool MainWindow::batchSkipsDialogs() const
+{
+    return batchRunActive && batchModeCheckBox->isChecked() && batchSkipDialogsCheckBox->isChecked();
+}
+
+// First-time encryption setup: asks (or auto-confirms in a skipping batch run), then runs it.
+void MainWindow::askEncryptionSetup()
+{
+    bool proceed = batchSkipsDialogs();
+    if (proceed) {
+        appendLog("Batch: running first-time encryption setup (dialog skipped).", "yellow");
+    } else {
+        QMessageBox::StandardButton reply = QMessageBox::question(
+            this,
+            "Encryption Setup Required",
+            "Flash encryption is not configured on this ESP32.\n\n"
+            "The application will now perform a 4-step setup:\n"
+            "1. Burn encryption key to eFuses (IRREVERSIBLE!)\n"
+            "2. Burn FLASH_CRYPT_CONFIG to 0xF (IRREVERSIBLE!)\n"
+            "3. Burn FLASH_CRYPT_CNT to 1 (IRREVERSIBLE!)\n"
+            "4. Encrypt bootloader + partition + firmware on host,\n"
+            "   then flash the encrypted images\n\n"
+            "⚠️ WARNING: Steps 1-3 are a ONE-TIME operation!\n"
+            "After burning, encryption is PERMANENT and cannot be undone.\n\n"
+            "Keep your key file safe - losing it will brick the device!\n\n"
+            "Do you want to proceed?",
+            QMessageBox::Yes | QMessageBox::No
+            );
+        proceed = (reply == QMessageBox::Yes);
+    }
+
+    if (proceed) {
+        performEncryptionSetup();
+        return;
+    }
+
+    appendLog("Encryption setup declined.", "yellow");
+    if (batchRunActive) {
+        batchRunActive = false;
+        appendLog("Batch board skipped.", "yellow");
+        updateStatus("Batch: board skipped");
+    }
+}
+
 void MainWindow::checkAndHandleKeyBurned()
 {
-    QMessageBox::StandardButton reply = QMessageBox::question(
+    QMessageBox::StandardButton reply = batchSkipsDialogs() ? QMessageBox::Yes : QMessageBox::question(
         this,
         "Key Already Burned",
         "BLOCK1 is read-protected, which means a flash encryption key has already been burned.\n\n"
@@ -1950,9 +2208,7 @@ void MainWindow::flashEncryptedFirmwareDirectly()
     appendLog("🔐 Flashing Encrypted Firmware", "green");
     appendLog("========================================", "green");
 
-    appendLog("🔄 Resetting ESP32...", "gray");
-    resetESP32();
-
+    // No separate reset: esptool's --before default-reset / --after hard-reset cover it.
     flashRetryCount = 0;
 
     QStringList args;
@@ -1962,7 +2218,7 @@ void MainWindow::flashEncryptedFirmwareDirectly()
     args << "--before" << "default-reset";
     args << "--after" << "hard-reset";
     args << "write-flash";
-    args << "-z";
+    if (compressCheckBox->isChecked()) args << "-z";
     args << "--flash-mode" << getFlashMode();
     args << "--flash-freq" << getFlashFreq();
     args << "--flash-size" << getFlashSize();
@@ -2056,9 +2312,7 @@ void MainWindow::flashWithoutEncryption()
     appendLog("📦 Flashing without Encryption", "gray");
     appendLog("========================================", "gray");
 
-    appendLog("🔄 Resetting ESP32...", "gray");
-    resetESP32();
-
+    // No separate reset: esptool's --before default-reset / --after hard-reset cover it.
     QStringList args;
     args << "--chip" << "esp32";
     args << "--port" << portComboBox->currentText();
@@ -2066,7 +2320,7 @@ void MainWindow::flashWithoutEncryption()
     args << "--before" << "default-reset";
     args << "--after" << "hard-reset";
     args << "write-flash";
-    args << "-z";
+    if (compressCheckBox->isChecked()) args << "-z";
     args << "--flash-mode" << getFlashMode();
     args << "--flash-freq" << getFlashFreq();
     args << "--flash-size" << getFlashSize();
@@ -2354,6 +2608,25 @@ void MainWindow::onPortDetected(const SimplePortInfo &port)
 {
     QString portName = port.portName;
     QString description = port.description;
+
+    // Non-ESP serial devices are listed but never probed with esptool.
+    if (!isLikelyEspPort(port)) {
+        if (portComboBox->findText(portName) < 0) {
+            portComboBox->addItem(portName);
+        }
+        return;
+    }
+
+    // Never disturb a running operation: runModuleCommand() would kill it.
+    if (isBusy()) {
+        if (portComboBox->findText(portName) < 0) {
+            portComboBox->addItem(portName);
+        }
+        appendLog(QString("ℹ️ %1 appeared while an operation is running. Press Refresh when it is idle.")
+                      .arg(portName), "yellow");
+        return;
+    }
+
     QString vidPid = (port.hasVendorIdentifier && port.hasProductIdentifier)
                          ? QString("%1:%2")
                                .arg(port.vendorIdentifier, 4, 16, QChar('0'))
@@ -2363,6 +2636,8 @@ void MainWindow::onPortDetected(const SimplePortInfo &port)
     commandQueue.clear();
     commandQueueIndex = 0;
     commandQueueRunning = false;
+    chipQueueFailed = false;
+    batchPendingStart = batchModeCheckBox->isChecked();
 
     int index = portComboBox->findText(portName);
     if (index < 0) {
@@ -2393,6 +2668,11 @@ void MainWindow::onPortDetected(const SimplePortInfo &port)
     isEncryptionConfigured = false;
     isFirstEncryptionCheck = true;
 
+    // Detection is the chip probe: flash-id decides whether a board answers,
+    // and only then is the rest of the chip information (summary) read.
+    probeFailureLogged = false;
+    portProbeActive = true;
+    chipPollTimer->stop();
     commandQueue.clear();
     commandQueue << "flash-id" << "summary";
     commandQueueIndex = 0;
@@ -2406,9 +2686,11 @@ void MainWindow::onPortDetected(const SimplePortInfo &port)
 void MainWindow::onPortRemoved(const QString &portName)
 {
     int index = portComboBox->findText(portName);
-    if (index >= 0) {
-        portComboBox->removeItem(index);
+    if (index < 0) {
+        return;   // never listed, nothing to do
     }
+    portComboBox->removeItem(index);
+    batchPendingStart = false;
 
     if (portComboBox->count() == 0) {
         portStatusLabel->setText("🔴 No ESP32 detected");
@@ -2423,12 +2705,16 @@ void MainWindow::onPortRemoved(const QString &portName)
         encryptionStatusLabel->setStyleSheet("color: #ff6b6b; font-weight: bold;");
         chipInfoReceived = false;
         flashSizeReceived = false;
-        commandQueueRunning = false;
-        commandQueue.clear();
-        commandQueueIndex = 0;
+        // Don't touch a flash in progress; an idle/detection queue can be dropped.
+        if (!isFlashing && !encryptionSetupInProgress && !isBurningFuses) {
+            commandQueueRunning = false;
+            commandQueue.clear();
+            commandQueueIndex = 0;
+        }
     }
 
     appendLog(QString("ESP32 disconnected: %1").arg(portName), "red");
+    updateChipPolling();
     updateFlashButton();
 }
 
@@ -2460,6 +2746,10 @@ void MainWindow::onProcessOutput()
     QString chunk = sanitizeEspOutput(QString::fromUtf8(data));
     processOutputBuffer += chunk;
 
+    if (pendingModule == "batch_probe") {
+        return;   // probe output is parsed on exit, not logged
+    }
+
     if (pendingModule == "esptool_flashid") {
         parseChipInfo(processOutputBuffer);
         parseFlashSize(processOutputBuffer);
@@ -2482,8 +2772,12 @@ void MainWindow::onProcessOutput()
         parseEncryptionStatus(processOutputBuffer);
     }
 
-    if (pendingModule != "espefuse_summary" || isFirstEncryptionCheck) {
-        appendLog(chunk);
+    const bool quietProbe = portProbeActive && pendingModule == "esptool_flashid";
+    if (!quietProbe && (pendingModule != "espefuse_summary" || isFirstEncryptionCheck)) {
+        const QString collapsed = collapseProgressLines(chunk);
+        if (!collapsed.isEmpty()) {
+            appendLog(collapsed);
+        }
     }
 }
 
@@ -2493,6 +2787,14 @@ void MainWindow::onProcessError()
 
     QByteArray data = esptoolProcess->readAllStandardError();
     QString error = sanitizeEspOutput(QString::fromUtf8(data));
+    if (pendingModule == "batch_probe") {
+        processOutputBuffer += error;   // keep it for the exit handler, but don't log every poll
+        return;
+    }
+    if (portProbeActive && pendingModule == "esptool_flashid") {
+        processOutputBuffer += error;   // an empty port is expected: the exit handler reports it once
+        return;
+    }
     appendLog("Error: " + error, "red");
 
     bool keyAlreadyBurned =
@@ -2541,6 +2843,11 @@ void MainWindow::onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus
 {
     bool success = (exitStatus == QProcess::NormalExit && exitCode == 0);
 
+    if (pendingModule == "batch_probe") {
+        handleBatchProbeResult(success);
+        return;
+    }
+
     bool wasEncryptionCheck = (pendingModule == "espefuse_summary");
     bool wasFuseStatus = (pendingModule == "espefuse_status");
     bool wasFlashId = (pendingModule == "esptool_flashid");
@@ -2574,7 +2881,20 @@ void MainWindow::onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus
 
     // ===== Pre-flash encryption check =====
     if (wasPreFlashCheck) {
+        // The queue is finished here (flash path never reaches its end), so clear the flag.
+        commandQueueRunning = false;
+        // Manual flashes count toward the batch counters too (when batch mode is on).
+        // Only the actual flash start counts; first-time setup does not.
+        auto armBatchCount = [this]() {
+            if (batchModeCheckBox->isChecked() && !batchRunActive) {
+                batchRunActive = true;
+                batchMac = currentBoardMac();
+                if (batchMac.isEmpty()) batchMac = "unknown MAC";
+            }
+        };
+
         if (!encryptFlashCheckBox->isChecked()) {
+            armBatchCount();
             flashWithoutEncryption();
             return;
         } else {
@@ -2583,32 +2903,13 @@ void MainWindow::onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus
 
             if (isEncryptionConfigured) {
                 appendLog("✅ Encryption is configured. Encrypting images then flashing.", "green");
-                QTimer::singleShot(300, this, [this]() {
+                QTimer::singleShot(300, this, [this, armBatchCount]() {
+                    armBatchCount();
                     flashWithEncryption();
                 });
             } else {
                 appendLog("ℹ️ Encryption is not configured. Showing setup warning...", "yellow");
-
-                QMessageBox::StandardButton reply = QMessageBox::question(
-                    this,
-                    "Encryption Setup Required",
-                    "Flash encryption is not configured on this ESP32.\n\n"
-                    "The application will now perform a 4-step setup:\n"
-                    "1. Burn encryption key to eFuses (IRREVERSIBLE!)\n"
-                    "2. Burn FLASH_CRYPT_CONFIG to 0xF (IRREVERSIBLE!)\n"
-                    "3. Burn FLASH_CRYPT_CNT to 1 (IRREVERSIBLE!)\n"
-                    "4. Encrypt bootloader + partition + firmware on host,\n"
-                    "   then flash the encrypted images\n\n"
-                    "⚠️ WARNING: Steps 1-3 are a ONE-TIME operation!\n"
-                    "After burning, encryption is PERMANENT and cannot be undone.\n\n"
-                    "Keep your key file safe - losing it will brick the device!\n\n"
-                    "Do you want to proceed?",
-                    QMessageBox::Yes | QMessageBox::No
-                    );
-
-                if (reply == QMessageBox::Yes) {
-                    performEncryptionSetup();
-                }
+                askEncryptionSetup();
             }
 
             return;
@@ -2618,19 +2919,14 @@ void MainWindow::onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus
     // ===== Per-file host-side encryption =====
     if (wasEncryptFile) {
         if (success) {
-            if (pendingEncryptedSourcePath == selectedBootloaderPath) {
-                encryptedBootloaderPath = pendingEncryptedOutputPath;
-                appendLog("✅ Bootloader encrypted: " + QFileInfo(encryptedBootloaderPath).fileName(), "green");
-            } else if (pendingEncryptedSourcePath == selectedPartitionPath) {
-                encryptedPartitionPath = pendingEncryptedOutputPath;
-                appendLog("✅ Partition table encrypted: " + QFileInfo(encryptedPartitionPath).fileName(), "green");
-            } else if (pendingEncryptedSourcePath == selectedFirmwarePath) {
-                encryptedFirmwarePath = pendingEncryptedOutputPath;
-                appendLog("✅ Firmware encrypted: " + QFileInfo(encryptedFirmwarePath).fileName(), "green");
-            } else {
-                appendLog("⚠️ Encrypted output does not match any known source — assuming firmware.", "yellow");
-                encryptedFirmwarePath = pendingEncryptedOutputPath;
+            if (!pendingEncryptCacheFinal.isEmpty()) {
+                QFile::remove(pendingEncryptCacheFinal);
+                if (QFile::rename(pendingEncryptedOutputPath, pendingEncryptCacheFinal)) {
+                    pendingEncryptedOutputPath = pendingEncryptCacheFinal;
+                }
+                pendingEncryptCacheFinal.clear();
             }
+            acceptEncryptedOutput(pendingEncryptedSourcePath, pendingEncryptedOutputPath);
 
             encryptionFileIndex++;
             progressBar->setValue(encryptionFileIndex);
@@ -2641,6 +2937,10 @@ void MainWindow::onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus
             return;
         } else {
             appendLog("❌ Failed to encrypt: " + QFileInfo(pendingEncryptedSourcePath).fileName(), "red");
+            if (!pendingEncryptCacheFinal.isEmpty()) {
+                QFile::remove(pendingEncryptedOutputPath);
+                pendingEncryptCacheFinal.clear();
+            }
             encryptionSetupInProgress = false;
             isFlashing = false;
             progressBar->setVisible(false);
@@ -2713,13 +3013,17 @@ void MainWindow::onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus
                 appendLog("🔄 Encryption setup complete!", "green");
                 appendLog("⚠️ IMPORTANT: Keep your key file safe! You'll need it for future flashes.", "yellow");
 
+                // A batch board that went through setup and flashed is a PASS.
+                const bool silentSetup = batchSkipsDialogs();
+                finishBatchBoard(true);
+
                 pendingModule.clear();
                 pendingArgs.clear();
 
                 // Reset the chip first, then optionally burn fuses, THEN show success dialog.
-                QTimer::singleShot(500, this, [this]() {
-                    resetESP32();
-                    appendLog("✅ Reset complete. ESP32 should boot normally.", "green");
+                QTimer::singleShot(500, this, [this, silentSetup]() {
+                    // esptool already hard-reset the chip after write-flash.
+                    appendLog("✅ ESP32 should boot normally.", "green");
 
                     // Check if any security fuses were selected alongside encryption
                     bool anyFusesSelected =
@@ -2743,13 +3047,17 @@ void MainWindow::onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus
                         // happened via the checkbox selection flow).
                         burnSecurityFuses();
                     } else {
-                        // No fuses selected — show the dialog right away
-                        QMessageBox::information(this, "Encryption Setup Complete",
-                                                 "Flash encryption has been configured successfully!\n\n"
-                                                 "The encrypted bootloader, partition table and firmware\n"
-                                                 "have been flashed.\n\n"
-                                                 "⚠️ IMPORTANT: Keep your key file safe!\n"
-                                                 "If you lose the key, the device will be permanently bricked.");
+                        // No fuses selected — show the dialog right away (unless skipped in batch)
+                        if (silentSetup) {
+                            appendLog("✅ Encryption setup complete (dialog skipped).", "green");
+                        } else {
+                            QMessageBox::information(this, "Encryption Setup Complete",
+                                                     "Flash encryption has been configured successfully!\n\n"
+                                                     "The encrypted bootloader, partition table and firmware\n"
+                                                     "have been flashed.\n\n"
+                                                     "⚠️ IMPORTANT: Keep your key file safe!\n"
+                                                     "If you lose the key, the device will be permanently bricked.");
+                        }
 
                         enableControls(true);
                     }
@@ -2863,6 +3171,30 @@ void MainWindow::onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus
         isFirstEncryptionCheck = false;
     }
 
+    if (!success && (wasFlashId || wasEncryptionCheck)) {
+        chipQueueFailed = true;
+    }
+
+    // The flash-id of a presence probe decides whether a chip is there at all.
+    const bool wasProbe = wasFlashId && portProbeActive;
+    if (wasProbe) {
+        portProbeActive = false;
+        if (success) {
+            probeFailureLogged = false;
+            chipInfoReceived = true;   // a chip answered: stop probing, the info is shown
+            portStatusLabel->setText(QString("🟢 ESP32 detected on %1").arg(portComboBox->currentText()));
+            portStatusLabel->setStyleSheet("font-weight: bold; color: green;");
+        } else {
+            // Nothing answered: drop the rest of the queue (no summary), show it once, keep polling.
+            commandQueue.clear();
+            commandQueueIndex = 0;
+            commandQueueRunning = false;
+            chipQueueFailed = true;
+            showNoChipDetected();
+        }
+        updateChipPolling();
+    }
+
     if (success) {
         updateStatus("Completed Successfully");
 
@@ -2910,7 +3242,7 @@ void MainWindow::onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus
         }
 
         eraseFlashBtn->setEnabled(true);
-    } else {
+    } else if (!wasProbe) {   // a silent probe with no chip is reported by showNoChipDetected()
         updateStatus("Failed");
         if (!wasEncryptionCheck && !wasFuseStatus) {
             appendLog("❌ Operation failed with exit code: " + QString::number(exitCode), "red");
@@ -2921,6 +3253,10 @@ void MainWindow::onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus
         if (wasFuseStatus) {
             appendLog("Failed to read fuse status. Check connection.", "yellow");
         }
+    }
+
+    if (wasNormalFlash || wasFlashEncrypted) {
+        finishBatchBoard(success);   // no-op unless this flash was batch-started
     }
 
     if (commandQueueRunning && (wasFlashId || wasEncryptionCheck)) {
@@ -3009,8 +3345,9 @@ void MainWindow::runModuleCommand(const QString &module, const QStringList &args
     QStringList fullArgs;
     fullArgs << "-m" << module << args;
 
-    if (module != "espefuse" || !args.contains("summary") ||
-        (pendingModule != "espefuse_summary" && pendingModule != "espefuse_status")) {
+    if (pendingModule != "batch_probe" &&
+        (module != "espefuse" || !args.contains("summary") ||
+         (pendingModule != "espefuse_summary" && pendingModule != "espefuse_status"))) {
         appendLog("Running: " + python + " " + fullArgs.join(" "), "gray");
     }
 
@@ -3034,6 +3371,11 @@ void MainWindow::runModuleCommand(const QString &module, const QStringList &args
 
 QString MainWindow::getPythonPath()
 {
+    // Probing spawns processes and blocks the UI, so do it once and remember the result.
+    if (!cachedPythonPath.isEmpty()) {
+        return cachedPythonPath;
+    }
+
     QStringList pythonExecutables;
     pythonExecutables << "python3" << "python" << "py" << "python3.11" << "python3.10" << "python3.9";
 
@@ -3043,6 +3385,7 @@ QString MainWindow::getPythonPath()
         if (process.waitForFinished(2000)) {
             QString output = process.readAllStandardOutput();
             if (output.contains("Python 3")) {
+                cachedPythonPath = pyExe;
                 return pyExe;
             }
         }
@@ -3075,8 +3418,280 @@ void MainWindow::updateStatus(const QString &status)
     statusLabel->setText(status);
 }
 
+bool MainWindow::isBusy() const
+{
+    return isFlashing || encryptionSetupInProgress || isBurningFuses || commandQueueRunning ||
+           (esptoolProcess && esptoolProcess->state() != QProcess::NotRunning);
+}
+
+bool MainWindow::anyFuseSelected() const
+{
+    return uartDownloadDisCheckBox->isChecked() ||
+           jtagDisableCheckBox->isChecked() ||
+           disableDlEncryptCheckBox->isChecked() ||
+           disableDlDecryptCheckBox->isChecked() ||
+           disableCacheCheckBox->isChecked() ||
+           consoleDebugDisableCheckBox->isChecked();
+}
+
+// Returns the MAC shown in the chip-info panel, or empty if it has not been read.
+QString MainWindow::currentBoardMac() const
+{
+    const QString text = chipMacLabel->text();
+    const int colon = text.indexOf(':');
+    if (colon < 0) return QString();
+    const QString mac = text.mid(colon + 1).trimmed().toUpper();
+    static const QRegularExpression macRe(QStringLiteral("^([0-9A-F]{2}:){5}[0-9A-F]{2}$"));
+    return macRe.match(mac).hasMatch() ? mac : QString();
+}
+
+void MainWindow::updateBatchCounter()
+{
+    const QString state = batchModeCheckBox->isChecked() ? "ON" : "OFF";
+    batchCounterLabel->setText(QString("Batch %1: %2 passed, %3 failed")
+                                   .arg(state).arg(batchPassCount).arg(batchFailCount));
+}
+
+// Timer tick while batch mode is armed: ask the chip whether it answers.
+// Silent (no log spam) and skipped while anything else is running.
+void MainWindow::probeBatchBoard()
+{
+    if (!batchModeCheckBox->isChecked() || isBusy() || batchRunActive ||
+        portComboBox->currentIndex() < 0) {
+        return;
+    }
+
+    QStringList args;
+    args << "--port" << portComboBox->currentText() << "flash-id";
+    pendingModule = "batch_probe";
+    pendingArgs = args;
+    runModuleCommand("esptool", args);
+}
+
+// A board answered (MAC read) or stopped answering (failed probe).
+void MainWindow::handleBatchProbeResult(bool success)
+{
+    QString mac;
+    if (success) {
+        static const QRegularExpression macRe(QStringLiteral("MAC:\\s*([0-9A-Fa-f:]{17})"));
+        const auto m = macRe.match(processOutputBuffer);
+        if (m.hasMatch()) {
+            mac = m.captured(1).toUpper();
+        }
+    }
+    pendingModule.clear();
+    pendingArgs.clear();
+
+    if (mac.isEmpty()) {
+        if (!batchLastMac.isEmpty()) {
+            appendLog("Board removed. Waiting for the next ESP32...", "gray");
+            updateStatus("Batch: waiting for ESP32");
+        }
+        batchLastMac.clear();
+        return;
+    }
+
+    if (mac == batchLastMac) {
+        return;   // same chip as last time: already handled (passed, failed or in progress)
+    }
+
+    batchLastMac = mac;
+    appendLog("ESP32 detected, MAC " + mac, "gray");
+    startBatchOnCurrentBoard();
+}
+
+// Outside batch mode: keep probing the selected port until a chip answers.
+// The COM port stays open with the programmer attached, so only the chip itself says a board is there.
+void MainWindow::updateChipPolling()
+{
+    const bool wantPolling = !batchModeCheckBox->isChecked() &&
+                             !chipInfoReceived &&
+                             portComboBox->currentIndex() >= 0;
+    if (wantPolling) {
+        if (!chipPollTimer->isActive()) {
+            chipPollTimer->start();
+        }
+    } else {
+        chipPollTimer->stop();
+    }
+}
+
+// Timer tick: one silent flash-id probe. A successful probe shows the chip information.
+void MainWindow::pollForChip()
+{
+    if (chipInfoReceived) {
+        chipPollTimer->stop();
+        return;
+    }
+    if (isBusy() || batchRunActive || batchModeCheckBox->isChecked() ||
+        portComboBox->currentIndex() < 0) {
+        return;
+    }
+
+    portProbeActive = true;
+    commandQueue.clear();
+    commandQueue << "flash-id" << "summary";
+    commandQueueIndex = 0;
+    commandQueueRunning = true;
+    chipQueueFailed = false;
+    executeNextCommand();
+}
+
+// A probe got no answer from the selected port. Explain once, clear the chip fields, keep polling.
+void MainWindow::showNoChipDetected()
+{
+    const QString port = portComboBox->currentText();
+
+    if (!probeFailureLogged) {
+        probeFailureLogged = true;
+        if (processOutputBuffer.contains("No module named", Qt::CaseInsensitive)) {
+            appendLog("❌ esptool is not installed. Install it with: pip install esptool", "red");
+        } else {
+            appendLog(QString("No ESP32 answering on %1. Connect or power the board; it is detected automatically.")
+                          .arg(port), "yellow");
+        }
+    }
+
+    portStatusLabel->setText(QString("🟡 %1 open, no ESP32 answering").arg(port));
+    portStatusLabel->setStyleSheet("font-weight: bold; color: #ffd43b;");
+    chipModelLabel->setText("Model: --");
+    chipRevisionLabel->setText("Revision: --");
+    chipCoresLabel->setText("Cores: --");
+    chipFeaturesLabel->setText("Features: --");
+    chipMacLabel->setText("MAC Address: --");
+    flashSizeLabel->setText("Flash Size: --");
+    encryptionStatusLabel->setText("🔓 Encryption: --");
+    encryptionStatusLabel->setStyleSheet("color: #ff6b6b; font-weight: bold;");
+    chipInfoReceived = false;
+    flashSizeReceived = false;
+    updateStatus("Waiting for ESP32");
+}
+
+// Reads the chip on the port that is already selected and, in batch mode,
+// starts programming it. Used when batch mode is switched on with a board connected.
+void MainWindow::startBatchOnCurrentBoard()
+{
+    if (!batchModeCheckBox->isChecked()) {
+        return;
+    }
+    if (portComboBox->currentIndex() < 0) {
+        appendLog("Batch mode armed: connect an ESP32 (or press Refresh).", "yellow");
+        updateStatus("Batch mode: waiting for an ESP32");
+        return;
+    }
+    if (isBusy()) {
+        appendLog("Batch mode armed: waiting for the current operation to finish.", "yellow");
+        return;
+    }
+
+    appendLog("Batch: reading the connected board on " + portComboBox->currentText() + "...", "gray");
+    updateStatus("Batch: reading board");
+    commandQueue.clear();
+    commandQueue << "flash-id" << "summary";
+    commandQueueIndex = 0;
+    commandQueueRunning = true;
+    chipQueueFailed = false;
+    batchPendingStart = true;
+    executeNextCommand();
+}
+
+// Called once the chip-info queue (flash-id + summary) has completed for a port.
+void MainWindow::onChipInfoReady()
+{
+    if (!batchPendingStart) {
+        return;
+    }
+    batchPendingStart = false;
+    if (!batchModeCheckBox->isChecked()) {
+        return;   // batch was switched off while the chip was being read
+    }
+    tryStartBatchBoard();
+}
+
+void MainWindow::tryStartBatchBoard()
+{
+    const QString mac = currentBoardMac();
+    if (mac.isEmpty()) {
+        appendLog("⏸ Batch paused: could not read the MAC address. Check the connection.", "red");
+        updateStatus("Batch paused: no MAC");
+        return;
+    }
+    if (batchDoneMacs.contains(mac)) {
+        appendLog("⏸ Board " + mac + " was already programmed in this batch. Swap to a new board.", "yellow");
+        updateStatus("Batch: board already done - swap board");
+        return;
+    }
+
+    const bool hasFiles = !selectedFirmwarePath.isEmpty() ||
+                          !selectedBootloaderPath.isEmpty() ||
+                          !selectedPartitionPath.isEmpty();
+    if (!hasFiles) {
+        appendLog("⏸ Batch paused: no firmware files selected.", "yellow");
+        updateStatus("Batch paused: select files");
+        return;
+    }
+
+    // Irreversible steps always need a person, so batch mode never starts them.
+    if (anyFuseSelected()) {
+        appendLog("⏸ Batch paused: security fuses are selected. Burn fuses manually.", "yellow");
+        updateStatus("Batch paused: fuses need manual burn");
+        return;
+    }
+    if (encryptFlashCheckBox->isChecked()) {
+        if (selectedKeyPath.isEmpty() || !QFile::exists(selectedKeyPath)) {
+            appendLog("⏸ Batch paused: select a valid encryption key file.", "yellow");
+            updateStatus("Batch paused: no key");
+            return;
+        }
+    }
+
+    batchMac = mac;
+    batchLastMac = mac;
+    batchRunActive = true;
+    appendLog("========================================", "gray");
+    appendLog(QString("▶ Batch board #%1  MAC %2").arg(batchPassCount + batchFailCount + 1).arg(mac), "gray");
+    updateStatus("Batch: programming " + mac);
+
+    if (encryptFlashCheckBox->isChecked() && !isEncryptionConfigured) {
+        // Same dialog as a manual flash (auto-confirmed only if "Skip setup dialogs" is ticked).
+        askEncryptionSetup();
+    } else if (encryptFlashCheckBox->isChecked()) {
+        flashWithEncryption();
+    } else {
+        flashWithoutEncryption();
+    }
+}
+
+void MainWindow::finishBatchBoard(bool success)
+{
+    if (!batchRunActive) {
+        return;
+    }
+    batchRunActive = false;
+
+    if (success) {
+        if (batchMac != "unknown MAC") {
+            batchDoneMacs.insert(batchMac);
+        }
+        ++batchPassCount;
+        appendLog("✅ PASS: " + batchMac + " - remove board and connect the next one.", "green");
+        updateStatus("Batch: PASS - swap board");
+    } else {
+        ++batchFailCount;
+        appendLog("❌ FAIL: " + batchMac + " - fix the problem and reconnect the board.", "red");
+        updateStatus("Batch: FAIL - swap board");
+    }
+    updateBatchCounter();
+}
+
 void MainWindow::enableControls(bool enable)
 {
+    // A batch flash that ends in an error path re-enables controls without the
+    // normal completion code; count it as a failure here.
+    if (enable && batchRunActive) {
+        finishBatchBoard(false);
+    }
+
     generateKeyBtn->setEnabled(enable);
     selectKeyBtn->setEnabled(enable);
     selectBootloaderBtn->setEnabled(enable);
@@ -3105,8 +3720,11 @@ void MainWindow::enableControls(bool enable)
 
 void MainWindow::cleanupEncryptedFile()
 {
-    auto removeIfExists = [this](QString &path) {
-        if (!path.isEmpty() && QFile::exists(path)) {
+    const QString cacheDir = encryptCacheDir();
+    auto removeIfExists = [this, &cacheDir](QString &path) {
+        // Cached ciphertext is kept on purpose so the next flash can reuse it.
+        const bool inCache = !cacheDir.isEmpty() && path.startsWith(cacheDir);
+        if (!path.isEmpty() && !inCache && QFile::exists(path)) {
             QFile::setPermissions(path,
                                   QFile::ReadOwner | QFile::WriteOwner | QFile::ReadUser | QFile::WriteUser);
             if (QFile::remove(path)) {
